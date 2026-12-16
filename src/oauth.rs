@@ -104,6 +104,48 @@ pub fn get_auth_url(redirect_uri: &str, state: Option<&str>) -> String {
     url.to_string()
 }
 
+/// Turn a token-endpoint error into an actionable message. `invalid_client`
+/// means the embedded OAuth client stopped working (tool-side: update or
+/// override GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET); `invalid_grant` means the
+/// account's token is expired or revoked (re-login the account).
+fn classify_token_endpoint_error(action: &str, status: reqwest::StatusCode, body: &str) -> String {
+    #[derive(serde::Deserialize)]
+    struct OAuthErrorBody {
+        error: Option<String>,
+        error_description: Option<String>,
+    }
+
+    let parsed: Option<OAuthErrorBody> = serde_json::from_str(body).ok();
+    let code = parsed.as_ref().and_then(|error| error.error.as_deref());
+    let description = parsed
+        .as_ref()
+        .and_then(|error| error.error_description.as_deref())
+        .map(str::trim)
+        .filter(|description| !description.is_empty());
+    let detail = || {
+        description
+            .map(|description| format!(" ({})", description))
+            .unwrap_or_default()
+    };
+
+    match code {
+        Some("invalid_client") => format!(
+            "Google rejected this tool's OAuth client credentials (HTTP {}){}; \
+             update agy-auth to the latest release, or set GOOGLE_CLIENT_ID / \
+             GOOGLE_CLIENT_SECRET to a working Antigravity client",
+            status.as_u16(),
+            detail()
+        ),
+        Some("invalid_grant") => format!(
+            "{} failed: the saved login is expired or revoked{}; \
+             re-login this account with `agy-auth add`",
+            action,
+            detail()
+        ),
+        _ => format!("{} failed (HTTP {}): {}", action, status.as_u16(), body),
+    }
+}
+
 pub async fn exchange_code(code: &str, redirect_uri: &str) -> Result<TokenResponse, String> {
     let client = reqwest::Client::new();
     let client_id = get_client_id();
@@ -133,7 +175,11 @@ pub async fn exchange_code(code: &str, redirect_uri: &str) -> Result<TokenRespon
         Ok(token_res)
     } else {
         let error_text = response.text().await.unwrap_or_default();
-        Err(format!("Token exchange failed ({}): {}", status, error_text))
+        Err(classify_token_endpoint_error(
+            "Token exchange",
+            status,
+            &error_text,
+        ))
     }
 }
 
@@ -163,8 +209,13 @@ pub async fn refresh_access_token(refresh_token: &str) -> Result<TokenResponse, 
         token_data.oauth_client_key = Some(DEFAULT_OAUTH_CLIENT_KEY.to_string());
         Ok(token_data)
     } else {
+        let status = response.status();
         let error_text = response.text().await.unwrap_or_default();
-        Err(format!("Refresh token failed: {}", error_text))
+        Err(classify_token_endpoint_error(
+            "Refresh token",
+            status,
+            &error_text,
+        ))
     }
 }
 
@@ -299,4 +350,50 @@ pub async fn ensure_fresh_token(
     token.is_gcp_tos = current_token.is_gcp_tos;
     token.project_id = current_token.project_id.clone();
     Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(code: u16) -> reqwest::StatusCode {
+        reqwest::StatusCode::from_u16(code).expect("valid status")
+    }
+
+    #[test]
+    fn invalid_client_points_at_the_tool() {
+        let message = classify_token_endpoint_error(
+            "Refresh token",
+            status(401),
+            r#"{"error":"invalid_client","error_description":"Unauthorized"}"#,
+        );
+        assert!(message.contains("OAuth client credentials"), "{}", message);
+        assert!(message.contains("GOOGLE_CLIENT_ID"), "{}", message);
+    }
+
+    #[test]
+    fn invalid_grant_points_at_the_account() {
+        let message = classify_token_endpoint_error(
+            "Refresh token",
+            status(400),
+            r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#,
+        );
+        assert!(message.contains("expired or revoked"), "{}", message);
+        assert!(message.contains("agy-auth add"), "{}", message);
+        assert!(message.contains("Token has been expired or revoked"), "{}", message);
+    }
+
+    #[test]
+    fn unknown_errors_keep_the_raw_body() {
+        let body = r#"{"error":"unreachable_network"}"#;
+        let message = classify_token_endpoint_error("Token exchange", status(503), body);
+        assert!(message.contains("HTTP 503"), "{}", message);
+        assert!(message.contains(body), "{}", message);
+    }
+
+    #[test]
+    fn non_json_errors_keep_the_raw_body() {
+        let message = classify_token_endpoint_error("Token exchange", status(500), "gateway exploded");
+        assert!(message.contains("gateway exploded"), "{}", message);
+    }
 }
