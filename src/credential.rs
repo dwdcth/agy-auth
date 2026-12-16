@@ -1,4 +1,78 @@
 use super::models::Account;
+use std::path::PathBuf;
+
+/// Native Antigravity credential-slot naming, verified against the official
+/// language-server binaries (desktop 2.35–2.41) and CLI (1.5.16–1.5.31):
+/// keyring service "gemini" holds accounts "antigravity" (regular) and
+/// "antigravity-unified" (unified-session mode, desktop 2.39+ / CLI 1.5.25+),
+/// with file fallbacks under `~/.gemini`: `jetski-standalone-oauth-token(-unified)`,
+/// the mode flag `antigravity-unified-session`, and the 1h keyring-failure
+/// marker `cache/antigravity-keyring-unavailable`.
+const KEYRING_SERVICE: &str = "gemini";
+const KEYRING_ACCOUNT_REGULAR: &str = "antigravity";
+const KEYRING_ACCOUNT_UNIFIED: &str = "antigravity-unified";
+const UNIFIED_SESSION_FLAG: &str = "antigravity-unified-session";
+const KEYRING_MARKER_TTL_SECS: u64 = 60 * 60;
+
+fn gemini_home() -> Result<PathBuf, String> {
+    let home = dirs::home_dir().ok_or("Unable to get home directory")?;
+    Ok(home.join(".gemini"))
+}
+
+/// True while the unified-session flag file exists: the language server keeps
+/// its credential in the `antigravity-unified` slot instead of `antigravity`.
+fn unified_session_active() -> bool {
+    gemini_home()
+        .map(|dir| dir.join(UNIFIED_SESSION_FLAG).exists())
+        .unwrap_or(false)
+}
+
+/// The keyring account name of the currently active credential slot.
+fn active_keyring_account() -> &'static str {
+    if unified_session_active() {
+        KEYRING_ACCOUNT_UNIFIED
+    } else {
+        KEYRING_ACCOUNT_REGULAR
+    }
+}
+
+/// Desktop language-server token files, active slot's first.
+pub fn ls_token_file_candidates() -> Vec<PathBuf> {
+    let Ok(gemini) = gemini_home() else {
+        return Vec::new();
+    };
+    let mut files = vec![
+        gemini.join("jetski-standalone-oauth-token-unified"),
+        gemini.join("jetski-standalone-oauth-token"),
+    ];
+    if !unified_session_active() {
+        files.swap(0, 1);
+    }
+    files
+}
+
+/// After a keyring failure the language server writes a marker and serves from
+/// the file fallback itself for an hour; the keyring copy may be stale then.
+fn keyring_marker_fresh() -> bool {
+    let Ok(gemini) = gemini_home() else {
+        return false;
+    };
+    let cache = gemini.join("cache");
+    [KEYRING_ACCOUNT_REGULAR, KEYRING_ACCOUNT_UNIFIED]
+        .iter()
+        .any(|account| marker_fresh(&cache.join(format!("{}-keyring-unavailable", account))))
+}
+
+fn marker_fresh(path: &std::path::Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < KEYRING_MARKER_TTL_SECS)
+}
 
 #[derive(serde::Serialize)]
 struct AntigravityCredentialToken {
@@ -24,7 +98,8 @@ struct StoredAntigravityCredentialToken {
 
 #[derive(Debug, serde::Deserialize)]
 struct StoredAntigravityCredentialPayload {
-    token: StoredAntigravityCredentialToken,
+    /// `null` means the account is signed out; only then is the field absent.
+    token: Option<StoredAntigravityCredentialToken>,
     auth_method: Option<String>,
 }
 
@@ -64,27 +139,34 @@ fn normalize_antigravity_credential_secret(secret: &str) -> Result<String, Strin
     Ok(trimmed.to_string())
 }
 
-fn parse_antigravity_system_credential(secret: &str) -> Result<AntigravitySystemCredential, String> {
+/// Parse a stored credential secret. `Ok(None)` means the stored payload is a
+/// signed-out record (`token: null`), not an error.
+fn parse_antigravity_system_credential(
+    secret: &str,
+) -> Result<Option<AntigravitySystemCredential>, String> {
     let payload_json = normalize_antigravity_credential_secret(secret)?;
     let payload: StoredAntigravityCredentialPayload = serde_json::from_str(&payload_json)
         .map_err(|e| format!("Failed to parse Antigravity system credential: {}", e))?;
-    let refresh_token = normalize_non_empty(payload.token.refresh_token.as_deref())
+    let Some(token) = payload.token else {
+        return Ok(None);
+    };
+    let refresh_token = normalize_non_empty(token.refresh_token.as_deref())
         .ok_or_else(|| "Antigravity system credential missing refresh_token".to_string())?;
 
-    Ok(AntigravitySystemCredential {
-        access_token: normalize_non_empty(payload.token.access_token.as_deref()),
+    Ok(Some(AntigravitySystemCredential {
+        access_token: normalize_non_empty(token.access_token.as_deref()),
         refresh_token,
-        token_type: normalize_non_empty(payload.token.token_type.as_deref()),
-        expiry: normalize_non_empty(payload.token.expiry.as_deref()),
+        token_type: normalize_non_empty(token.token_type.as_deref()),
+        expiry: normalize_non_empty(token.expiry.as_deref()),
         auth_method: normalize_non_empty(payload.auth_method.as_deref()),
-    })
+    }))
 }
 
 /// Read the currently active Antigravity credential from OS secret storage.
 pub fn read_antigravity_system_credential() -> Result<Option<AntigravitySystemCredential>, String> {
     let secret = read_antigravity_system_credential_secret()?;
     match secret {
-        Some(secret) => parse_antigravity_system_credential(&secret).map(Some),
+        Some(secret) => parse_antigravity_system_credential(&secret),
         None => Ok(None),
     }
 }
@@ -98,9 +180,9 @@ fn read_antigravity_system_credential_secret() -> Result<Option<String>, String>
             .args([
                 "find-generic-password",
                 "-s",
-                "gemini",
+                KEYRING_SERVICE,
                 "-a",
-                "antigravity",
+                active_keyring_account(),
                 "-w",
             ])
             .output()
@@ -165,7 +247,7 @@ fn read_antigravity_system_credential_secret() -> Result<Option<String>, String>
         const CRED_TYPE_GENERIC: u32 = 1;
         const ERROR_NOT_FOUND: i32 = 1168;
 
-        let target_wide: Vec<u16> = OsStr::new("gemini:antigravity")
+        let target_wide: Vec<u16> = OsStr::new(&format!("{}:{}", KEYRING_SERVICE, active_keyring_account()))
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -218,27 +300,37 @@ fn read_antigravity_system_credential_secret() -> Result<Option<String>, String>
     {
         use std::process::Command;
 
-        let output = match Command::new("secret-tool")
-            .args(["lookup", "service", "gemini", "username", "antigravity"])
-            .output()
-        {
-            Ok(output) => output,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // secret-tool is not installed; the AGY CLI token file is the storage.
-                return read_antigravity_cli_token_file();
-            }
-            Err(e) => return Err(format!("Failed to run secret-tool: {}", e)),
-        };
+        // While the keyring-failure marker is fresh the language server serves
+        // from its file fallback itself, so the keyring copy may be stale.
+        if !keyring_marker_fresh() {
+            let output = match Command::new("secret-tool")
+                .args([
+                    "lookup",
+                    "service",
+                    KEYRING_SERVICE,
+                    "username",
+                    active_keyring_account(),
+                ])
+                .output()
+            {
+                Ok(output) => output,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // secret-tool is not installed; the token files are the storage.
+                    return read_credential_fallback_files();
+                }
+                Err(e) => return Err(format!("Failed to run secret-tool: {}", e)),
+            };
 
-        if output.status.success() {
-            let secret = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !secret.is_empty() {
-                return Ok(Some(secret));
+            if output.status.success() {
+                let secret = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !secret.is_empty() {
+                    return Ok(Some(secret));
+                }
             }
         }
 
-        // Secret Service returned nothing usable; fall back to the AGY CLI token file.
-        read_antigravity_cli_token_file()
+        // Secret Service unavailable or empty; fall back to the token files.
+        read_credential_fallback_files()
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -279,9 +371,9 @@ pub fn write_antigravity_system_credential(account: &Account) -> Result<(), Stri
             .args([
                 "delete-generic-password",
                 "-s",
-                "gemini",
+                KEYRING_SERVICE,
                 "-a",
-                "antigravity",
+                active_keyring_account(),
             ])
             .output();
 
@@ -289,9 +381,9 @@ pub fn write_antigravity_system_credential(account: &Account) -> Result<(), Stri
             .args([
                 "add-generic-password",
                 "-s",
-                "gemini",
+                KEYRING_SERVICE,
                 "-a",
-                "antigravity",
+                active_keyring_account(),
                 "-w",
                 &keychain_value,
                 "-A",
@@ -342,11 +434,12 @@ pub fn write_antigravity_system_credential(account: &Account) -> Result<(), Stri
         const CRED_TYPE_GENERIC: u32 = 1;
         const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
 
-        let target_wide: Vec<u16> = OsStr::new("gemini:antigravity")
+        let active_account = active_keyring_account();
+        let target_wide: Vec<u16> = OsStr::new(&format!("{}:{}", KEYRING_SERVICE, active_account))
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let user_wide: Vec<u16> = OsStr::new("antigravity")
+        let user_wide: Vec<u16> = OsStr::new(active_account)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -385,9 +478,14 @@ pub fn write_antigravity_system_credential(account: &Account) -> Result<(), Stri
     {
         use colored::Colorize;
 
-        // The AGY CLI reads this file directly when no Secret Service is available
-        // (headless Linux), so always keep it in sync with the active account.
+        // The AGY CLI reads its token file directly when no Secret Service is
+        // available (headless Linux), and the desktop language server does the
+        // same via its own fallback file, so keep both in sync with the active
+        // account. Writing goes to the currently active credential slot.
         write_antigravity_cli_token_file(account)?;
+        if let Some(ls_path) = ls_token_file_candidates().first() {
+            let _ = write_token_profile_file(account, ls_path);
+        }
 
         if let Err(e) = write_antigravity_credential_via_secret_tool(&payload_json) {
             eprintln!(
@@ -404,9 +502,9 @@ pub fn write_antigravity_system_credential(account: &Account) -> Result<(), Stri
     Ok(())
 }
 
-/// Location of the AGY CLI's own file-based credential fallback on Linux.
+/// Location of the AGY CLI's own file-based credential fallback.
 #[cfg(target_os = "linux")]
-fn antigravity_cli_token_path() -> Result<std::path::PathBuf, String> {
+fn antigravity_cli_token_path() -> Result<PathBuf, String> {
     let home = dirs::home_dir().ok_or("Unable to get home directory")?;
     Ok(home
         .join(".gemini")
@@ -414,21 +512,27 @@ fn antigravity_cli_token_path() -> Result<std::path::PathBuf, String> {
         .join("antigravity-oauth-token"))
 }
 
+/// First usable file fallback: the language-server token files (active slot
+/// first), then the AGY CLI token file.
 #[cfg(target_os = "linux")]
-fn read_antigravity_cli_token_file() -> Result<Option<String>, String> {
-    let path = antigravity_cli_token_path()?;
-    match std::fs::read_to_string(&path) {
-        Ok(content) => {
-            let trimmed = content.trim();
-            if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(trimmed.to_string()))
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("Failed to read AGY CLI token file: {}", e)),
+fn read_credential_fallback_files() -> Result<Option<String>, String> {
+    let mut candidates = ls_token_file_candidates();
+    if let Ok(cli_path) = antigravity_cli_token_path() {
+        candidates.push(cli_path);
     }
+    for path in candidates {
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    return Ok(Some(trimmed.to_string()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed to read token file {}: {}", path.display(), e)),
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(target_os = "linux")]
@@ -470,6 +574,13 @@ struct AntigravityCliTokenFileToken {
 
 #[cfg(target_os = "linux")]
 fn write_antigravity_cli_token_file(account: &Account) -> Result<(), String> {
+    write_token_profile_file(account, &antigravity_cli_token_path()?)
+}
+
+/// Payload format written by the AGY CLI itself to `antigravity-oauth-token`
+/// and by the desktop language server to `jetski-standalone-oauth-token`.
+#[cfg(target_os = "linux")]
+fn write_token_profile_file(account: &Account, path: &std::path::Path) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
@@ -495,7 +606,6 @@ fn write_antigravity_cli_token_file(account: &Account) -> Result<(), String> {
     })
     .map_err(|e| format!("Failed to serialize AGY CLI token file: {}", e))?;
 
-    let path = antigravity_cli_token_path()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             format!("Failed to create AGY CLI token directory: {}", e)
@@ -507,7 +617,7 @@ fn write_antigravity_cli_token_file(account: &Account) -> Result<(), String> {
         .write(true)
         .create(true)
         .truncate(true)
-        .open(&path)
+        .open(path)
         .map_err(|e| format!("Failed to create AGY CLI token file: {}", e))?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("Failed to restrict AGY CLI token permissions: {}", e))?;
@@ -527,9 +637,9 @@ fn write_antigravity_credential_via_secret_tool(payload_json: &str) -> Result<()
             "store",
             "--label=gemini",
             "service",
-            "gemini",
+            KEYRING_SERVICE,
             "username",
-            "antigravity",
+            active_keyring_account(),
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -552,4 +662,42 @@ fn write_antigravity_credential_via_secret_tool(payload_json: &str) -> Result<()
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_out_null_token_is_not_a_credential() {
+        let parsed = parse_antigravity_system_credential(r#"{"token":null,"auth_method":"consumer"}"#);
+        assert!(matches!(parsed, Ok(None)));
+    }
+
+    #[test]
+    fn parses_native_profile_payload() {
+        let payload = r#"{"token":{"access_token":"ya29.a0","token_type":"Bearer","refresh_token":"1//0eabc","expiry":"2026-12-16T00:00:00Z"},"auth_method":"consumer","id_token_email":"user@gmail.com","unified":true}"#;
+        let parsed = parse_antigravity_system_credential(payload)
+            .expect("payload should parse")
+            .expect("token should be present");
+        assert_eq!(parsed.refresh_token, "1//0eabc");
+        assert_eq!(parsed.auth_method.as_deref(), Some("consumer"));
+    }
+
+    #[test]
+    fn parses_go_keyring_base64_wrapped_payload() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let payload = r#"{"token":{"refresh_token":"1//0eabc"}}"#;
+        let wrapped = format!("go-keyring-base64:{}", STANDARD.encode(payload));
+        let parsed = parse_antigravity_system_credential(&wrapped)
+            .expect("wrapped payload should parse")
+            .expect("token should be present");
+        assert_eq!(parsed.refresh_token, "1//0eabc");
+    }
+
+    #[test]
+    fn missing_refresh_token_is_an_error() {
+        let parsed = parse_antigravity_system_credential(r#"{"token":{"access_token":"ya29"}} "#);
+        assert!(parsed.is_err());
+    }
 }

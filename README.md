@@ -38,6 +38,16 @@ Debian/Ubuntu 包名为 `libsecret-tools`）；headless 环境没有 Secret Serv
 写入 AGY CLI 的 token 文件（`~/.gemini/antigravity-cli/antigravity-oauth-token`），
 无需安装额外依赖。注意：正在运行的 `agy` 会话会缓存旧凭据，切换后需重启会话生效。
 
+凭据槽协议（对齐官方语言服务 2.35–2.41 / CLI 1.5.16–1.5.31 的二进制实证）：系统凭据
+位于 keyring 服务 `gemini` 下的 `antigravity` 账号；桌面 2.39+ / CLI 1.5.25+ 的
+统一会话模式改用 `antigravity-unified` 账号，以旗标文件
+`~/.gemini/antigravity-unified-session` 的存在为准。读取/写入/导入自动跟随当前活跃
+槽；`token: null` 的载荷视为已登出。Linux 无 Secret Service 时的文件回落链为：
+`~/.gemini/jetski-standalone-oauth-token(-unified)`（桌面语言服务）→
+`~/.gemini/antigravity-cli/antigravity-oauth-token`（AGY CLI）；语言服务写入
+`~/.gemini/cache/antigravity-*-keyring-unavailable` 标记后的 1 小时内也会优先读文件
+（keyring 内容可能已过期）。
+
 ---
 
 ## 2. 命令行参考 (CLI Subcommands)

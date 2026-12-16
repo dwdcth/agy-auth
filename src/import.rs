@@ -264,10 +264,11 @@ fn discover_local_refresh_token() -> Result<(String, &'static str), String> {
 
 fn read_cli_oauth_refresh_token() -> Result<Option<String>, String> {
     let home = dirs::home_dir().ok_or("Unable to get home directory")?;
-    let candidates = [
-        home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
-        home.join(".gemini/antigravity/antigravity-oauth-token"),
-    ];
+    // Desktop language-server fallback files first (active slot's), then the
+    // AGY CLI's own token files.
+    let mut candidates: Vec<std::path::PathBuf> = super::credential::ls_token_file_candidates();
+    candidates.push(home.join(".gemini/antigravity-cli/antigravity-oauth-token"));
+    candidates.push(home.join(".gemini/antigravity/antigravity-oauth-token"));
 
     for path in candidates {
         if !path.exists() {
