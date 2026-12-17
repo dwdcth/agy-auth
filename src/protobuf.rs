@@ -27,7 +27,7 @@ pub fn encode_string_field(field_num: u32, value: &str) -> Vec<u8> {
 
 /// Encode Varint field (wire_type = 0)
 pub fn encode_varint_field(field_num: u32, value: u64) -> Vec<u8> {
-    let tag = (field_num << 3) | 0;
+    let tag = field_num << 3;
     let mut field = encode_varint(tag as u64);
     field.extend(encode_varint(value));
     field
@@ -36,7 +36,7 @@ pub fn encode_varint_field(field_num: u32, value: u64) -> Vec<u8> {
 /// Read Protobuf Varint
 pub fn read_varint(data: &[u8], offset: usize) -> Result<(u64, usize), String> {
     let mut result = 0u64;
-    let mut shift = 0;
+    let mut shift = 0u32;
     let mut pos = offset;
 
     loop {
@@ -44,6 +44,12 @@ pub fn read_varint(data: &[u8], offset: usize) -> Result<(u64, usize), String> {
             return Err("Incomplete protobuf varint".to_string());
         }
         let byte = data[pos];
+        // A varint occupies at most 10 bytes, and the 10th may only carry a
+        // single value bit; anything beyond would shift past 64 bits (debug
+        // panic) or silently wrap (release).
+        if shift >= 64 || (shift == 63 && (byte & 0x7F) > 1) {
+            return Err("Protobuf varint overflow".to_string());
+        }
         result |= ((byte & 0x7F) as u64) << shift;
         pos += 1;
         if byte & 0x80 == 0 {
@@ -53,6 +59,18 @@ pub fn read_varint(data: &[u8], offset: usize) -> Result<(u64, usize), String> {
     }
 
     Ok((result, pos))
+}
+
+/// Resolve a length-delimited field's `[start, end)` byte range, rejecting
+/// lengths that overflow `usize` or run past the end of `data`.
+fn length_delimited_range(data: &[u8], offset: usize) -> Result<(usize, usize), String> {
+    let (length, content_offset) = read_varint(data, offset)?;
+    let length = usize::try_from(length).map_err(|_| "Protobuf length overflow".to_string())?;
+    let end = content_offset
+        .checked_add(length)
+        .filter(|&end| end <= data.len())
+        .ok_or_else(|| "Incomplete protobuf length-delimited field".to_string())?;
+    Ok((content_offset, end))
 }
 
 /// Skip Protobuf field
@@ -65,16 +83,22 @@ pub fn skip_field(data: &[u8], offset: usize, wire_type: u8) -> Result<usize, St
         }
         1 => {
             // 64-bit
-            Ok(offset + 8)
+            offset
+                .checked_add(8)
+                .filter(|&end| end <= data.len())
+                .ok_or_else(|| "Incomplete protobuf fixed64 field".to_string())
         }
         2 => {
             // Length-delimited
-            let (length, content_offset) = read_varint(data, offset)?;
-            Ok(content_offset + length as usize)
+            let (_, end) = length_delimited_range(data, offset)?;
+            Ok(end)
         }
         5 => {
             // 32-bit
-            Ok(offset + 4)
+            offset
+                .checked_add(4)
+                .filter(|&end| end <= data.len())
+                .ok_or_else(|| "Incomplete protobuf fixed32 field".to_string())
         }
         _ => Err(format!("Unknown wire_type: {}", wire_type)),
     }
@@ -107,9 +131,7 @@ pub fn create_oauth_info_with_metadata(
     let field3 = encode_string_field(3, refresh_token);
 
     // Field 4: expiry (nested Timestamp message, wire_type = 2)
-    let timestamp_tag = (1 << 3) | 0;
-    let mut timestamp_msg = encode_varint(timestamp_tag);
-    timestamp_msg.extend(encode_varint(expiry as u64));
+    let mut timestamp_msg = encode_varint_field(1, expiry as u64);
     timestamp_msg.extend(encode_varint_field(2, 0));
 
     let field4 = encode_len_delim_field(4, &timestamp_msg);
@@ -157,12 +179,8 @@ pub fn remove_unified_topic_entry(data: &[u8], target_key: &str) -> Result<Vec<u
         let next_offset = skip_field(data, new_offset, wire_type)?;
 
         let should_remove = if field_num == 1 && wire_type == 2 {
-            let (length, content_offset) = read_varint(data, new_offset)?;
-            let length = length as usize;
-            if content_offset + length > data.len() {
-                return Err("Incomplete Topic.data entry".to_string());
-            }
-            let entry = &data[content_offset..content_offset + length];
+            let (content_offset, end) = length_delimited_range(data, new_offset)?;
+            let entry = &data[content_offset..end];
             unified_topic_entry_key(entry) == Some(target_key)
         } else {
             false
@@ -185,12 +203,8 @@ fn unified_topic_entry_key(data: &[u8]) -> Option<&str> {
         let field_num = (tag >> 3) as u32;
 
         if field_num == 1 && wire_type == 2 {
-            let (length, content_offset) = read_varint(data, new_offset).ok()?;
-            let length = length as usize;
-            if content_offset + length > data.len() {
-                return None;
-            }
-            return std::str::from_utf8(&data[content_offset..content_offset + length]).ok();
+            let (content_offset, end) = length_delimited_range(data, new_offset).ok()?;
+            return std::str::from_utf8(&data[content_offset..end]).ok();
         }
 
         offset = skip_field(data, new_offset, wire_type).ok()?;
@@ -217,12 +231,8 @@ fn extract_refresh_token_via_sentinel(data: &[u8]) -> Option<String> {
         let field_num = (tag >> 3) as u32;
 
         if field_num == 1 && wire_type == 2 {
-            let (length, content_offset) = read_varint(data, new_offset).ok()?;
-            let length = length as usize;
-            if content_offset + length > data.len() {
-                return None;
-            }
-            let entry = &data[content_offset..content_offset + length];
+            let (content_offset, end) = length_delimited_range(data, new_offset).ok()?;
+            let entry = &data[content_offset..end];
             if let Some(refresh_token) = extract_refresh_token_from_unified_entry(entry) {
                 return Some(refresh_token);
             }
@@ -245,12 +255,8 @@ fn extract_refresh_token_from_unified_entry(data: &[u8]) -> Option<String> {
         let field_num = (tag >> 3) as u32;
 
         if wire_type == 2 {
-            let (length, content_offset) = read_varint(data, new_offset).ok()?;
-            let length = length as usize;
-            if content_offset + length > data.len() {
-                return None;
-            }
-            let value = &data[content_offset..content_offset + length];
+            let (content_offset, end) = length_delimited_range(data, new_offset).ok()?;
+            let value = &data[content_offset..end];
             if field_num == 1 {
                 if let Ok(key) = std::str::from_utf8(value) {
                     // Official sentinel written by agy-auth / cockpit inject path.
@@ -285,12 +291,8 @@ fn extract_string_field(data: &[u8], target_field: u32) -> Option<String> {
         let field_num = (tag >> 3) as u32;
 
         if field_num == target_field && wire_type == 2 {
-            let (length, content_offset) = read_varint(data, new_offset).ok()?;
-            let length = length as usize;
-            if content_offset + length > data.len() {
-                return None;
-            }
-            let value = &data[content_offset..content_offset + length];
+            let (content_offset, end) = length_delimited_range(data, new_offset).ok()?;
+            let value = &data[content_offset..end];
             return String::from_utf8(value.to_vec()).ok();
         }
 
@@ -320,29 +322,22 @@ fn scan_refresh_token_strings(data: &[u8]) -> Option<String> {
             let field_num = (tag >> 3) as u32;
 
             if wire_type == 2 {
-                let (length, content_offset) = match read_varint(data, new_offset) {
-                    Ok(v) => v,
+                let (content_offset, end) = match length_delimited_range(data, new_offset) {
+                    Ok(range) => range,
                     Err(_) => break,
                 };
-                let length = length as usize;
-                if content_offset + length > data.len() {
-                    break;
-                }
-                let value = &data[content_offset..content_offset + length];
+                let value = &data[content_offset..end];
 
                 if let Ok(s) = std::str::from_utf8(value) {
                     if looks_like_refresh_token(s) {
                         return Some(s.trim().to_string());
                     }
                     // Nested base64(OAuthTokenInfo) commonly appears as field 1 of Row.
+                    // The recursive walk below already scans every string field of the
+                    // decoded payload, including the refresh-token field.
                     if field_num == 1 && s.len() > 40 {
                         if let Ok(decoded) = general_purpose::STANDARD.decode(s.trim()) {
                             if let Some(token) = walk(&decoded, depth + 1) {
-                                return Some(token);
-                            }
-                            if let Some(token) = extract_string_field(&decoded, 3)
-                                .filter(|t| looks_like_refresh_token(&t))
-                            {
                                 return Some(token);
                             }
                         }
@@ -353,7 +348,7 @@ fn scan_refresh_token_strings(data: &[u8]) -> Option<String> {
                     return Some(token);
                 }
 
-                offset = content_offset + length;
+                offset = end;
             } else {
                 offset = match skip_field(data, new_offset, wire_type) {
                     Ok(v) => v,
@@ -365,4 +360,274 @@ fn scan_refresh_token_strings(data: &[u8]) -> Option<String> {
     }
 
     walk(data, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Walk the top-level fields of a protobuf message, returning the byte
+    /// range of the first length-delimited field with the given number.
+    fn find_len_delim_field(data: &[u8], target_field: u32) -> Option<(usize, usize)> {
+        let mut offset = 0;
+        while offset < data.len() {
+            let (tag, new_offset) = read_varint(data, offset).ok()?;
+            let field_num = (tag >> 3) as u32;
+            let wire_type = (tag & 7) as u8;
+            if field_num == target_field && wire_type == 2 {
+                return length_delimited_range(data, new_offset).ok();
+            }
+            offset = skip_field(data, new_offset, wire_type).ok()?;
+        }
+        None
+    }
+
+    /// True when the message carries a varint field with the given number.
+    fn has_varint_field(data: &[u8], target_field: u32) -> bool {
+        let mut offset = 0;
+        while offset < data.len() {
+            let (tag, new_offset) = match read_varint(data, offset) {
+                Ok(v) => v,
+                Err(_) => return false,
+            };
+            let field_num = (tag >> 3) as u32;
+            let wire_type = (tag & 7) as u8;
+            if field_num == target_field && wire_type == 0 {
+                return true;
+            }
+            offset = match skip_field(data, new_offset, wire_type) {
+                Ok(next) => next,
+                Err(_) => return false,
+            };
+        }
+        false
+    }
+
+    fn sample_oauth_info() -> Vec<u8> {
+        create_oauth_info_with_metadata(
+            "ya29.access-token",
+            "1//0grefresh-token-abcdef",
+            1_800_000_000,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn sample_unified_topic_data() -> Vec<u8> {
+        let oauth_info = sample_oauth_info();
+        let row = encode_string_field(1, &general_purpose::STANDARD.encode(&oauth_info));
+        let entry = [
+            encode_string_field(1, "oauthTokenInfoSentinelKey"),
+            encode_len_delim_field(2, &row),
+        ]
+        .concat();
+        encode_len_delim_field(1, &entry)
+    }
+
+    #[test]
+    fn varint_round_trip_including_max() {
+        for value in [
+            0u64,
+            1,
+            127,
+            128,
+            300,
+            1_800_000_000,
+            u32::MAX as u64,
+            u64::MAX,
+        ] {
+            let encoded = encode_varint(value);
+            let (decoded, consumed) = read_varint(&encoded, 0).unwrap();
+            assert_eq!(decoded, value, "round trip failed for {}", value);
+            assert_eq!(consumed, encoded.len());
+        }
+    }
+
+    #[test]
+    fn varint_overflow_is_rejected() {
+        // 11 continuation bytes: beyond the 10-byte varint limit.
+        assert!(read_varint(&[0x80u8; 11], 0).is_err());
+
+        // A 10th byte carrying value bits above 1 would shift past 64 bits.
+        let mut bytes = [0x80u8; 10];
+        bytes[9] = 0x82;
+        assert!(read_varint(&bytes, 0).is_err());
+
+        // The legal boundary still decodes: u64::MAX is 9x 0xFF + 0x01.
+        let mut max = [0xFFu8; 10];
+        max[9] = 0x01;
+        assert_eq!(read_varint(&max, 0).unwrap().0, u64::MAX);
+    }
+
+    #[test]
+    fn truncated_varint_is_rejected() {
+        assert!(read_varint(&[], 0).is_err());
+        assert!(read_varint(&[0x80], 0).is_err());
+    }
+
+    #[test]
+    fn string_field_round_trip() {
+        let encoded = encode_string_field(3, "hello \u{1F680} world");
+        assert_eq!(
+            extract_string_field(&encoded, 3).as_deref(),
+            Some("hello \u{1F680} world")
+        );
+        // Wrong field number is not returned.
+        assert!(extract_string_field(&encoded, 4).is_none());
+    }
+
+    #[test]
+    fn skip_field_rejects_out_of_bounds_and_unknown_wire_types() {
+        // fixed64 / fixed32 past the end of the buffer.
+        assert!(skip_field(&[0u8; 7], 0, 1).is_err());
+        assert!(skip_field(&[0u8; 7], 4, 1).is_err());
+        assert!(skip_field(&[0u8; 3], 0, 5).is_err());
+        // Length-delimited content past the end.
+        assert!(skip_field(&[16], 0, 2).is_err());
+        // Huge lengths must neither overflow nor pass.
+        let mut huge = encode_varint(u64::MAX);
+        huge.extend_from_slice(&[0u8; 8]);
+        assert!(skip_field(&huge, 0, 2).is_err());
+        // Unknown / deprecated wire types (groups) are rejected.
+        for wire in [3u8, 4, 6, 7] {
+            assert!(skip_field(&[0u8; 8], 0, wire).is_err());
+        }
+        // In-bounds fixed-width fields still skip exactly their size.
+        assert_eq!(skip_field(&[0u8; 8], 0, 1).unwrap(), 8);
+        assert_eq!(skip_field(&[0u8; 8], 0, 5).unwrap(), 4);
+    }
+
+    #[test]
+    fn oauth_info_fields_round_trip() {
+        let expiry: i64 = 1_800_000_000;
+        let info = sample_oauth_info();
+
+        assert_eq!(
+            extract_string_field(&info, 1).as_deref(),
+            Some("ya29.access-token")
+        );
+        assert_eq!(extract_string_field(&info, 2).as_deref(), Some("Bearer"));
+        assert_eq!(
+            extract_string_field(&info, 3).as_deref(),
+            Some("1//0grefresh-token-abcdef")
+        );
+
+        // Field 4 nests a Timestamp { seconds: expiry (field 1), nanos: 0 (field 2) };
+        // the encoding must stay byte-compatible with the native client.
+        let (start, end) = find_len_delim_field(&info, 4).expect("field 4 present");
+        let timestamp = &info[start..end];
+        let (tag, offset) = read_varint(timestamp, 0).unwrap();
+        // Tag = (field 1 << 3) | wire type 0.
+        assert_eq!(tag, 1 << 3);
+        let (seconds, offset) = read_varint(timestamp, offset).unwrap();
+        assert_eq!(seconds, expiry as u64);
+        let (tag, offset) = read_varint(timestamp, offset).unwrap();
+        // Tag = (field 2 << 3) | wire type 0.
+        assert_eq!(tag, 2 << 3);
+        let (nanos, end) = read_varint(timestamp, offset).unwrap();
+        assert_eq!(nanos, 0);
+        assert_eq!(end, timestamp.len());
+    }
+
+    #[test]
+    fn gmail_accounts_never_carry_gcp_tos_flag() {
+        let forced = create_oauth_info_with_metadata(
+            "a",
+            "1//0grefresh-token-abcdef",
+            0,
+            Some(true),
+            None,
+            Some("dev@example.com"),
+        );
+        assert!(has_varint_field(&forced, 6));
+
+        let gmail = create_oauth_info_with_metadata(
+            "a",
+            "1//0grefresh-token-abcdef",
+            0,
+            Some(true),
+            None,
+            Some("User@Gmail.com"),
+        );
+        assert!(!has_varint_field(&gmail, 6));
+    }
+
+    #[test]
+    fn remove_entry_keeps_other_sentinels() {
+        let keep = create_unified_topic_entry("userStatusSentinelKey", b"status-payload");
+        let target = create_unified_topic_entry("oauthTokenInfoSentinelKey", b"secret");
+        let mut data = keep.clone();
+        data.extend_from_slice(&target);
+
+        let cleaned = remove_unified_topic_entry(&data, "oauthTokenInfoSentinelKey").unwrap();
+        assert_eq!(cleaned, keep);
+
+        // Removing a key that is not present leaves everything untouched.
+        let untouched = remove_unified_topic_entry(&data, "missing").unwrap();
+        assert_eq!(untouched, data);
+    }
+
+    #[test]
+    fn remove_entry_removes_all_matching_copies() {
+        let target = create_unified_topic_entry("dup", b"x");
+        let mut data = target.clone();
+        data.extend_from_slice(&target);
+        let cleaned = remove_unified_topic_entry(&data, "dup").unwrap();
+        assert!(cleaned.is_empty());
+    }
+
+    #[test]
+    fn remove_entry_rejects_corrupt_input() {
+        // Field 1 (len-delimited) claiming 200 bytes in a 4-byte buffer.
+        let data = [0x0Au8, 0xC8, 0x01, 0x01];
+        assert!(remove_unified_topic_entry(&data, "k").is_err());
+    }
+
+    #[test]
+    fn extracts_refresh_token_from_unified_oauth_token() {
+        let token = extract_refresh_token_from_unified_oauth_token(&sample_unified_topic_data());
+        assert_eq!(token.as_deref(), Some("1//0grefresh-token-abcdef"));
+    }
+
+    #[test]
+    fn scan_finds_refresh_token_without_sentinel() {
+        // Fallback path: a bare string field containing a refresh token.
+        let data = encode_string_field(9, "1//0gfallback-refresh-token");
+        let token = extract_refresh_token_from_unified_oauth_token(&data);
+        assert_eq!(token.as_deref(), Some("1//0gfallback-refresh-token"));
+
+        // Nested one level deep inside a message.
+        let nested = encode_len_delim_field(2, &data);
+        assert_eq!(
+            extract_refresh_token_from_unified_oauth_token(&nested).as_deref(),
+            Some("1//0gfallback-refresh-token")
+        );
+
+        // Nothing that looks like a refresh token -> None.
+        assert!(extract_refresh_token_from_unified_oauth_token(b"").is_none());
+        assert!(
+            extract_refresh_token_from_unified_oauth_token(&encode_string_field(1, "short"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn extract_tolerates_truncated_and_malformed_input() {
+        let data = sample_unified_topic_data();
+
+        // Every truncation must return without panicking.
+        for cut in 0..data.len() {
+            let _ = extract_refresh_token_from_unified_oauth_token(&data[..cut]);
+            let _ = remove_unified_topic_entry(&data[..cut], "oauthTokenInfoSentinelKey");
+        }
+
+        // Single-byte corruption must not panic either.
+        for i in 0..data.len() {
+            let mut corrupted = data.clone();
+            corrupted[i] ^= 0xFF;
+            let _ = extract_refresh_token_from_unified_oauth_token(&corrupted);
+            let _ = remove_unified_topic_entry(&corrupted, "oauthTokenInfoSentinelKey");
+        }
+    }
 }

@@ -1,5 +1,4 @@
 use serde_json::{Map, Value};
-use std::io::Write;
 use std::path::Path;
 
 /// Synchronize Google's account-selection cache, not OAuth credentials.
@@ -68,19 +67,12 @@ fn sync_active_account_at(path: &Path, email: &str) -> anyhow::Result<()> {
     };
     // Validate before creating directories or replacing any existing file.
     let updated = updated_accounts(value, email)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Missing cache parent directory"))?;
-    std::fs::create_dir_all(parent)?;
-    // A same-directory temporary file allows atomic replacement on supported platforms.
-    // NamedTempFile creates private (0600) files on Unix and cleans up on failure.
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut temporary, &updated)?;
-    temporary.write_all(b"\n")?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist(path)
-        .with_context(|| format!("Failed to replace {}", path.display()))?;
+    let mut content = serde_json::to_vec_pretty(&updated)?;
+    content.push(b'\n');
+    // Atomic owner-only replacement through the shared fs_util helper: parents
+    // (including the shared `~/.gemini`) are created but never chmod'd, and
+    // readers never observe a truncated cache file.
+    super::fs_util::atomic_write_private(path, &content).map_err(|e| anyhow::anyhow!(e))?;
     Ok(())
 }
 

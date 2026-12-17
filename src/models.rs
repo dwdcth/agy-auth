@@ -152,3 +152,9 @@ impl AccountIndex {
         }
     }
 }
+
+impl Default for AccountIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}

@@ -12,6 +12,9 @@ const KEYRING_SERVICE: &str = "gemini";
 const KEYRING_ACCOUNT_REGULAR: &str = "antigravity";
 const KEYRING_ACCOUNT_UNIFIED: &str = "antigravity-unified";
 const UNIFIED_SESSION_FLAG: &str = "antigravity-unified-session";
+/// Linux-only: after a keyring failure the language server writes this marker
+/// and serves from its file fallback for an hour.
+#[cfg(target_os = "linux")]
 const KEYRING_MARKER_TTL_SECS: u64 = 60 * 60;
 
 fn gemini_home() -> Result<PathBuf, String> {
@@ -53,25 +56,35 @@ pub fn ls_token_file_candidates() -> Vec<PathBuf> {
 
 /// After a keyring failure the language server writes a marker and serves from
 /// the file fallback itself for an hour; the keyring copy may be stale then.
+#[cfg(target_os = "linux")]
 fn keyring_marker_fresh() -> bool {
     let Ok(gemini) = gemini_home() else {
         return false;
     };
-    let cache = gemini.join("cache");
-    [KEYRING_ACCOUNT_REGULAR, KEYRING_ACCOUNT_UNIFIED]
-        .iter()
-        .any(|account| marker_fresh(&cache.join(format!("{}-keyring-unavailable", account))))
+    // Only the active slot's marker matters: a failure of the other slot does
+    // not make the current keyring copy stale.
+    marker_fresh(
+        &gemini
+            .join("cache")
+            .join(format!("{}-keyring-unavailable", active_keyring_account())),
+    )
 }
 
+#[cfg(target_os = "linux")]
 fn marker_fresh(path: &std::path::Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age.as_secs() < KEYRING_MARKER_TTL_SECS)
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .map(|modified| marker_within_ttl(modified, std::time::SystemTime::now()))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn marker_within_ttl(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    match now.duration_since(modified) {
+        Ok(age) => age.as_secs() < KEYRING_MARKER_TTL_SECS,
+        // A marker stamped in the future (clock skew) is treated as stale.
+        Err(_) => false,
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -171,6 +184,87 @@ pub fn read_antigravity_system_credential() -> Result<Option<AntigravitySystemCr
     }
 }
 
+/// Windows Credential Manager FFI, shared by the read and write paths (the
+/// struct/extern declarations used to be duplicated in both).
+#[cfg(target_os = "windows")]
+mod win_cred {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    pub(super) struct FileTime {
+        pub(super) dw_low_date_time: u32,
+        pub(super) dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    pub(super) struct CredentialW {
+        pub(super) flags: u32,
+        pub(super) cred_type: u32,
+        pub(super) target_name: *const u16,
+        pub(super) comment: *const u16,
+        pub(super) last_written: FileTime,
+        pub(super) credential_blob_size: u32,
+        pub(super) credential_blob: *const u8,
+        pub(super) persist: u32,
+        pub(super) attribute_count: u32,
+        pub(super) attributes: *const std::ffi::c_void,
+        pub(super) target_alias: *const u16,
+        pub(super) user_name: *const u16,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        pub(super) fn CredReadW(
+            target_name: *const u16,
+            type_: u32,
+            flags: u32,
+            credential: *mut *mut CredentialW,
+        ) -> i32;
+        pub(super) fn CredWriteW(credential: *const CredentialW, flags: u32) -> i32;
+        pub(super) fn CredFree(buffer: *mut std::ffi::c_void);
+    }
+
+    pub(super) const CRED_TYPE_GENERIC: u32 = 1;
+    pub(super) const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
+    pub(super) const ERROR_NOT_FOUND: i32 = 1168;
+
+    pub(super) fn wide(value: &str) -> Vec<u16> {
+        OsStr::new(value)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// RAII guard freeing the CREDENTIAL buffer returned by `CredReadW`, so
+    /// `CredFree` runs on every path including early returns.
+    pub(super) struct CredentialGuard {
+        ptr: *mut CredentialW,
+    }
+
+    impl CredentialGuard {
+        pub(super) fn new(ptr: *mut CredentialW) -> Self {
+            Self { ptr }
+        }
+
+        pub(super) fn get(&self) -> Option<&CredentialW> {
+            if self.ptr.is_null() {
+                None
+            } else {
+                Some(unsafe { &*self.ptr })
+            }
+        }
+    }
+
+    impl Drop for CredentialGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe { CredFree(self.ptr.cast()) };
+            }
+        }
+    }
+}
+
 fn read_antigravity_system_credential_secret() -> Result<Option<String>, String> {
     #[cfg(target_os = "macos")]
     {
@@ -191,7 +285,8 @@ fn read_antigravity_system_credential_secret() -> Result<Option<String>, String>
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             // Item not found
-            if stderr.contains("could not be found") || stderr.contains("SecKeychainSearchCopyNext") {
+            if stderr.contains("could not be found") || stderr.contains("SecKeychainSearchCopyNext")
+            {
                 return Ok(None);
             }
             return Err(format!("Keychain read failed: {}", stderr.trim()));
@@ -207,51 +302,11 @@ fn read_antigravity_system_credential_secret() -> Result<Option<String>, String>
 
     #[cfg(target_os = "windows")]
     {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
         use std::ptr;
+        use win_cred::{wide, CredReadW, CredentialGuard, CRED_TYPE_GENERIC, ERROR_NOT_FOUND};
 
-        #[repr(C)]
-        struct FileTime {
-            dw_low_date_time: u32,
-            dw_high_date_time: u32,
-        }
-
-        #[repr(C)]
-        struct CredentialW {
-            flags: u32,
-            cred_type: u32,
-            target_name: *const u16,
-            comment: *const u16,
-            last_written: FileTime,
-            credential_blob_size: u32,
-            credential_blob: *const u8,
-            persist: u32,
-            attribute_count: u32,
-            attributes: *const std::ffi::c_void,
-            target_alias: *const u16,
-            user_name: *const u16,
-        }
-
-        #[link(name = "advapi32")]
-        extern "system" {
-            fn CredReadW(
-                target_name: *const u16,
-                type_: u32,
-                flags: u32,
-                credential: *mut *mut CredentialW,
-            ) -> i32;
-            fn CredFree(buffer: *mut std::ffi::c_void);
-        }
-
-        const CRED_TYPE_GENERIC: u32 = 1;
-        const ERROR_NOT_FOUND: i32 = 1168;
-
-        let target_wide: Vec<u16> = OsStr::new(&format!("{}:{}", KEYRING_SERVICE, active_keyring_account()))
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut credential_ptr: *mut CredentialW = ptr::null_mut();
+        let target_wide = wide(&format!("{}:{}", KEYRING_SERVICE, active_keyring_account()));
+        let mut credential_ptr: *mut win_cred::CredentialW = ptr::null_mut();
 
         unsafe {
             if CredReadW(
@@ -270,40 +325,44 @@ fn read_antigravity_system_credential_secret() -> Result<Option<String>, String>
                     error
                 ));
             }
+        }
 
-            if credential_ptr.is_null() {
-                return Ok(None);
-            }
+        // The guard frees the buffer on every return path below.
+        let guard = CredentialGuard::new(credential_ptr);
+        let Some(credential) = guard.get() else {
+            return Ok(None);
+        };
 
-            let credential = &*credential_ptr;
-            let secret = if credential.credential_blob.is_null() || credential.credential_blob_size == 0
-            {
-                String::new()
-            } else {
-                let bytes = std::slice::from_raw_parts(
+        let secret = if credential.credential_blob.is_null() || credential.credential_blob_size == 0
+        {
+            String::new()
+        } else {
+            // SAFETY: `credential` is a live CREDENTIALW whose blob spans
+            // exactly `credential_blob_size` bytes, per the Windows contract.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
                     credential.credential_blob,
                     credential.credential_blob_size as usize,
-                );
-                String::from_utf8_lossy(bytes).trim().to_string()
+                )
             };
-            CredFree(credential_ptr.cast());
+            String::from_utf8_lossy(bytes).trim().to_string()
+        };
 
-            if secret.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(secret))
-            }
+        if secret.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(secret))
         }
     }
 
     #[cfg(target_os = "linux")]
     {
-        use std::process::Command;
+        use std::process::{Command, Stdio};
 
         // While the keyring-failure marker is fresh the language server serves
         // from its file fallback itself, so the keyring copy may be stale.
         if !keyring_marker_fresh() {
-            let output = match Command::new("secret-tool")
+            let spawn_result = Command::new("secret-tool")
                 .args([
                     "lookup",
                     "service",
@@ -311,9 +370,12 @@ fn read_antigravity_system_credential_secret() -> Result<Option<String>, String>
                     "username",
                     active_keyring_account(),
                 ])
-                .output()
-            {
-                Ok(output) => output,
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn();
+
+            let child = match spawn_result {
+                Ok(child) => child,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     // secret-tool is not installed; the token files are the storage.
                     return read_credential_fallback_files();
@@ -321,6 +383,21 @@ fn read_antigravity_system_credential_secret() -> Result<Option<String>, String>
                 Err(e) => return Err(format!("Failed to run secret-tool: {}", e)),
             };
 
+            let output = match wait_output_with_timeout(child) {
+                Ok(output) => output,
+                Err(secret_tool_err) => {
+                    // Degradation path: on headless Linux (no GUI session) or
+                    // with a locked keyring daemon, `secret-tool lookup` can
+                    // time out even though the token files hold a valid
+                    // credential. Serve the file fallback first; only when it
+                    // holds nothing either is the keyring error surfaced.
+                    return match read_credential_fallback_files() {
+                        Ok(Some(secret)) => Ok(Some(secret)),
+                        Ok(None) => Err(secret_tool_err),
+                        Err(fallback_err) => Err(fallback_err),
+                    };
+                }
+            };
             if output.status.success() {
                 let secret = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if !secret.is_empty() {
@@ -367,19 +444,15 @@ pub fn write_antigravity_system_credential(account: &Account) -> Result<(), Stri
         let encoded_payload = STANDARD.encode(&payload_json);
         let keychain_value = format!("go-keyring-base64:{}", encoded_payload);
 
-        let _ = Command::new("security")
-            .args([
-                "delete-generic-password",
-                "-s",
-                KEYRING_SERVICE,
-                "-a",
-                active_keyring_account(),
-            ])
-            .output();
-
+        // `-U` makes add-generic-password add-or-update the item atomically;
+        // the previous delete-then-add sequence left a window where agy / the
+        // language server could read a missing credential.
+        // `-A` lets any app read the item without a GUI prompt and must stay:
+        // agy and the language server are separate binaries sharing this entry.
         let output = Command::new("security")
             .args([
                 "add-generic-password",
+                "-U",
                 "-s",
                 KEYRING_SERVICE,
                 "-a",
@@ -399,51 +472,17 @@ pub fn write_antigravity_system_credential(account: &Account) -> Result<(), Stri
 
     #[cfg(target_os = "windows")]
     {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
         use std::ptr;
-
-        #[repr(C)]
-        struct FileTime {
-            dw_low_date_time: u32,
-            dw_high_date_time: u32,
-        }
-
-        #[repr(C)]
-        struct CredentialW {
-            flags: u32,
-            cred_type: u32,
-            target_name: *const u16,
-            comment: *const u16,
-            last_written: FileTime,
-            credential_blob_size: u32,
-            credential_blob: *const u8,
-            persist: u32,
-            attribute_count: u32,
-            attributes: *const std::ffi::c_void,
-            target_alias: *const u16,
-            user_name: *const u16,
-        }
-
-        #[link(name = "advapi32")]
-        extern "system" {
-            fn CredDeleteW(target_name: *const u16, type_: u32, flags: u32) -> i32;
-            fn CredWriteW(credential: *const CredentialW, flags: u32) -> i32;
-        }
-
-        const CRED_TYPE_GENERIC: u32 = 1;
-        const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
+        use win_cred::{
+            wide, CredWriteW, CredentialW, FileTime, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+        };
 
         let active_account = active_keyring_account();
-        let target_wide: Vec<u16> = OsStr::new(&format!("{}:{}", KEYRING_SERVICE, active_account))
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let user_wide: Vec<u16> = OsStr::new(active_account)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let target_wide = wide(&format!("{}:{}", KEYRING_SERVICE, active_account));
+        let user_wide = wide(active_account);
         let secret = payload_json.as_bytes();
+        let credential_blob_size = u32::try_from(secret.len())
+            .map_err(|_| "Windows credential payload exceeds 4 GiB".to_string())?;
 
         let credential = CredentialW {
             flags: 0,
@@ -454,7 +493,7 @@ pub fn write_antigravity_system_credential(account: &Account) -> Result<(), Stri
                 dw_low_date_time: 0,
                 dw_high_date_time: 0,
             },
-            credential_blob_size: secret.len() as u32,
+            credential_blob_size,
             credential_blob: secret.as_ptr(),
             persist: CRED_PERSIST_LOCAL_MACHINE,
             attribute_count: 0,
@@ -463,8 +502,9 @@ pub fn write_antigravity_system_credential(account: &Account) -> Result<(), Stri
             user_name: user_wide.as_ptr(),
         };
 
+        // CredWriteW creates or replaces the entry atomically; the previous
+        // CredDeleteW pre-delete was redundant and widened the failure window.
         unsafe {
-            let _ = CredDeleteW(target_wide.as_ptr(), CRED_TYPE_GENERIC, 0);
             if CredWriteW(&credential, 0) == 0 {
                 return Err(format!(
                     "Failed to write to Windows Credential Manager: {}",
@@ -484,7 +524,14 @@ pub fn write_antigravity_system_credential(account: &Account) -> Result<(), Stri
         // account. Writing goes to the currently active credential slot.
         write_antigravity_cli_token_file(account)?;
         if let Some(ls_path) = ls_token_file_candidates().first() {
-            let _ = write_token_profile_file(account, ls_path);
+            if let Err(e) = write_token_profile_file(account, ls_path) {
+                eprintln!(
+                    "{} Failed to update the Antigravity language-server credential file {}: {}",
+                    "Warning:".yellow().bold(),
+                    ls_path.display(),
+                    e
+                );
+            }
         }
 
         if let Err(e) = write_antigravity_credential_via_secret_tool(&payload_json) {
@@ -513,23 +560,48 @@ fn antigravity_cli_token_path() -> Result<PathBuf, String> {
 }
 
 /// First usable file fallback: the language-server token files (active slot
-/// first), then the AGY CLI token file.
+/// first), then the AGY CLI token file. Signed-out records (`token: null`)
+/// do not stop the search: the next candidate may still hold credentials.
 #[cfg(target_os = "linux")]
 fn read_credential_fallback_files() -> Result<Option<String>, String> {
     let mut candidates = ls_token_file_candidates();
     if let Ok(cli_path) = antigravity_cli_token_path() {
         candidates.push(cli_path);
     }
+    read_credential_from_files(&candidates)
+}
+
+/// Shared core of [`read_credential_fallback_files`], parameterized over the
+/// candidate list so tests can drive arbitrary file layouts.
+#[cfg(target_os = "linux")]
+fn read_credential_from_files(candidates: &[PathBuf]) -> Result<Option<String>, String> {
     for path in candidates {
-        match std::fs::read_to_string(&path) {
-            Ok(content) => {
-                let trimmed = content.trim();
-                if !trimmed.is_empty() {
-                    return Ok(Some(trimmed.to_string()));
-                }
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed to read token file {}: {}",
+                    path.display(),
+                    e
+                ))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("Failed to read token file {}: {}", path.display(), e)),
+        };
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match parse_antigravity_system_credential(trimmed) {
+            // A signed-out record: keep looking at the next candidate.
+            Ok(None) => continue,
+            Ok(Some(_)) => return Ok(Some(trimmed.to_string())),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to parse token file {}: {}",
+                    path.display(),
+                    e
+                ))
+            }
         }
     }
     Ok(None)
@@ -574,16 +646,20 @@ struct AntigravityCliTokenFileToken {
 
 #[cfg(target_os = "linux")]
 fn write_antigravity_cli_token_file(account: &Account) -> Result<(), String> {
-    write_token_profile_file(account, &antigravity_cli_token_path()?)
+    let path = antigravity_cli_token_path()?;
+    // agy-auth owns the `antigravity-cli` directory, so it is safe to enforce
+    // owner-only permissions there. `~/.gemini` itself is shared with the
+    // native CLI / language server and is never chmod'd by agy-auth.
+    if let Some(parent) = path.parent() {
+        super::fs_util::ensure_private_dir(parent)?;
+    }
+    write_token_profile_file(account, &path)
 }
 
 /// Payload format written by the AGY CLI itself to `antigravity-oauth-token`
 /// and by the desktop language server to `jetski-standalone-oauth-token`.
 #[cfg(target_os = "linux")]
 fn write_token_profile_file(account: &Account, path: &std::path::Path) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-
     let expiry = chrono::DateTime::from_timestamp(account.token.expiry_timestamp, 0)
         .unwrap_or_else(chrono::Utc::now);
     let expiry_local = chrono::DateTime::<chrono::Local>::from(expiry)
@@ -606,25 +682,20 @@ fn write_token_profile_file(account: &Account, path: &std::path::Path) -> Result
     })
     .map_err(|e| format!("Failed to serialize AGY CLI token file: {}", e))?;
 
+    // Parents like `~/.gemini` are shared with the native CLI / language
+    // server: create them when missing but never change their mode. The file
+    // itself lands owner-only (0600) through the atomic private write, which
+    // also removes the old truncate-then-chmod TOCTOU window.
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
-            format!("Failed to create AGY CLI token directory: {}", e)
+            format!(
+                "Failed to create token directory {}: {}",
+                parent.display(),
+                e
+            )
         })?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
-
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .map_err(|e| format!("Failed to create AGY CLI token file: {}", e))?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("Failed to restrict AGY CLI token permissions: {}", e))?;
-    file.write_all(payload.as_bytes())
-        .map_err(|e| format!("Failed to write AGY CLI token file: {}", e))?;
-
-    Ok(())
+    super::fs_util::atomic_write_private(path, payload.as_bytes())
 }
 
 #[cfg(target_os = "linux")]
@@ -647,21 +718,97 @@ fn write_antigravity_credential_via_secret_tool(payload_json: &str) -> Result<()
         .spawn()
         .map_err(|e| format!("failed to spawn secret-tool: {}", e))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(payload_json.as_bytes())
-            .map_err(|e| format!("failed to write to secret-tool: {}", e))?;
-    }
+    // Keep any stdin write error aside instead of failing fast: when
+    // secret-tool dies early the write fails with a broken pipe, but the
+    // child must still be reaped below, and its stderr carries the real
+    // reason it died. The child's exit status is therefore reported first.
+    let mut stdin = child.stdin.take();
+    let write_err = stdin
+        .as_mut()
+        .and_then(|pipe| pipe.write_all(payload_json.as_bytes()).err())
+        .map(|e| format!("failed to write to secret-tool: {}", e));
+    // Dropping stdin closes the pipe so secret-tool sees EOF.
+    drop(stdin);
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("failed to wait for secret-tool: {}", e))?;
+    let output = wait_output_with_timeout(child)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("secret-tool write failed: {}", stderr.trim()));
     }
+    if let Some(write_err) = write_err {
+        return Err(write_err);
+    }
 
     Ok(())
+}
+
+/// Reap a spawned secret-tool child with a hard timeout: poll `try_wait()` and
+/// on expiry `kill()` + `wait()` so a wedged keyring daemon (no GUI session,
+/// locked keyring) can never hang the CLI forever.
+#[cfg(target_os = "linux")]
+fn wait_output_with_timeout(
+    mut child: std::process::Child,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    const SECRET_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+
+    // Drain stdout/stderr on helper threads so the child can never deadlock on
+    // a full pipe while we poll, and the data is ready once it exits.
+    let mut stdout_thread = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
+        })
+    });
+    let mut stderr_thread = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
+        })
+    });
+
+    // Join a drainer thread once its pipe is at EOF; `take` makes collecting
+    // the same handle twice yield an empty buffer instead of double-joining.
+    let collect = |handle: &mut Option<std::thread::JoinHandle<Vec<u8>>>| {
+        handle
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default()
+    };
+
+    let deadline = Instant::now() + SECRET_TOOL_TIMEOUT;
+    let status = loop {
+        match child
+            .try_wait()
+            .map_err(|e| format!("failed to wait for secret-tool: {}", e))?
+        {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // The kill + wait above released the child's pipe write ends,
+                // so both drainers see EOF and join promptly; reaping them
+                // here keeps the timeout path from abandoning the threads.
+                let _ = collect(&mut stdout_thread);
+                let _ = collect(&mut stderr_thread);
+                return Err(format!(
+                    "secret-tool timed out after {}s (keyring daemon not responding?)",
+                    SECRET_TOOL_TIMEOUT.as_secs()
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    };
+
+    Ok(std::process::Output {
+        status,
+        stdout: collect(&mut stdout_thread),
+        stderr: collect(&mut stderr_thread),
+    })
 }
 
 #[cfg(test)]
@@ -670,7 +817,8 @@ mod tests {
 
     #[test]
     fn signed_out_null_token_is_not_a_credential() {
-        let parsed = parse_antigravity_system_credential(r#"{"token":null,"auth_method":"consumer"}"#);
+        let parsed =
+            parse_antigravity_system_credential(r#"{"token":null,"auth_method":"consumer"}"#);
         assert!(matches!(parsed, Ok(None)));
     }
 
@@ -699,5 +847,122 @@ mod tests {
     fn missing_refresh_token_is_an_error() {
         let parsed = parse_antigravity_system_credential(r#"{"token":{"access_token":"ya29"}} "#);
         assert!(parsed.is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::*;
+
+        fn write_file(path: &std::path::Path, content: &str) {
+            std::fs::write(path, content).unwrap();
+        }
+
+        const SIGNED_OUT: &str = r#"{"token":null,"auth_method":"consumer"}"#;
+        const SIGNED_IN: &str = r#"{"token":{"access_token":"ya29.a0","token_type":"Bearer","refresh_token":"1//0eabc","expiry":"2026-12-16T00:00:00Z"},"auth_method":"consumer"}"#;
+
+        #[test]
+        fn fallback_files_skip_signed_out_records() {
+            let dir = tempfile::tempdir().unwrap();
+            let signed_out = dir.path().join("unified");
+            let signed_in = dir.path().join("regular");
+            write_file(&signed_out, SIGNED_OUT);
+            write_file(&signed_in, SIGNED_IN);
+
+            // The first candidate is a signed-out record: the search must
+            // continue to the next candidate instead of returning nothing.
+            let secret = read_credential_from_files(&[signed_out.clone(), signed_in.clone()])
+                .unwrap()
+                .expect("second candidate holds credentials");
+            let parsed = parse_antigravity_system_credential(&secret)
+                .unwrap()
+                .expect("secret parses to a credential");
+            assert_eq!(parsed.refresh_token, "1//0eabc");
+
+            // All candidates signed out -> no credential.
+            assert!(read_credential_from_files(&[signed_out]).unwrap().is_none());
+        }
+
+        #[test]
+        fn fallback_files_skip_empty_files_and_report_corrupt_ones() {
+            let dir = tempfile::tempdir().unwrap();
+            let empty = dir.path().join("empty");
+            let valid = dir.path().join("valid");
+            write_file(&empty, "   \n");
+            write_file(&valid, SIGNED_IN);
+            let secret = read_credential_from_files(&[empty, valid])
+                .unwrap()
+                .expect("empty files are skipped");
+            assert!(secret.contains("1//0eabc"));
+
+            let corrupt = dir.path().join("corrupt");
+            write_file(&corrupt, "not json");
+            assert!(read_credential_from_files(&[corrupt]).is_err());
+        }
+
+        #[test]
+        fn marker_ttl_rejects_stale_and_future_markers() {
+            use std::time::{Duration, SystemTime};
+            let now = SystemTime::now();
+            assert!(marker_within_ttl(now, now));
+            assert!(marker_within_ttl(now - Duration::from_secs(600), now));
+            assert!(!marker_within_ttl(
+                now - Duration::from_secs(KEYRING_MARKER_TTL_SECS + 1),
+                now
+            ));
+            // A marker stamped in the future (clock skew) counts as stale.
+            assert!(!marker_within_ttl(now + Duration::from_secs(600), now));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn cli_token_file_is_private_and_gemini_root_keeps_its_mode() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let account = Account {
+                id: "test-id".to_string(),
+                email: "user@example.com".to_string(),
+                name: None,
+                tags: Vec::new(),
+                notes: None,
+                token: crate::models::TokenData::new(
+                    "ya29.a0".to_string(),
+                    "1//0eabc".to_string(),
+                    3600,
+                    Some("user@example.com".to_string()),
+                ),
+                quota: None,
+                tier: None,
+                tier_name: None,
+                tier_updated_at: None,
+                disabled: false,
+                disabled_reason: None,
+                disabled_at: None,
+                created_at: 0,
+                last_used: 0,
+            };
+
+            let gemini = tempfile::tempdir().unwrap();
+            // Pretend this is the shared `~/.gemini` root with a relaxed mode.
+            std::fs::set_permissions(gemini.path(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+
+            let ls_path = gemini.path().join("jetski-standalone-oauth-token");
+            write_token_profile_file(&account, &ls_path).unwrap();
+
+            // The token file is owner-only; the shared parent was only created,
+            // never chmod'd.
+            assert_eq!(
+                std::fs::metadata(&ls_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(gemini.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+        }
     }
 }

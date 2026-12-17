@@ -55,6 +55,10 @@ Debian/Ubuntu 包名为 `libsecret-tools`）；headless 环境没有 Secret Serv
 * **列出所有已登录账号**：
   ```bash
   agy-auth list  # 或者 agy-auth ls
+
+  # 输出结构化 JSON（含 id/index/active/email/tier/tags 等元数据，
+  # 绝不包含任何 token），方便脚本或 GUI 封装调用
+  agy-auth list --json
   ```
 
 * **添加账号（支持浏览器登录）**：
@@ -64,12 +68,17 @@ Debian/Ubuntu 包名为 `libsecret-tools`）；headless 环境没有 Secret Serv
   
   # 或者直接传入已有的 refresh_token 进行静默添加
   agy-auth add "<refresh_token>"
+
+  # 从 stdin 传入 refresh_token（避免敏感 token 进入 shell history / ps）
+  echo "$TOKEN" | agy-auth add --stdin
   ```
 
 * **切换激活账户**：
   ```bash
   agy-auth switch <account_email_or_id> # 或者 agy-auth use <email_or_id>
   ```
+  `<account>` 既可以是邮箱 / UUID，也可以是 `agy-auth list` 显示的行号
+  （`switch` / `delete` / `tier` 均支持行号指定）。
   切换时会同步系统凭据及 `~/.gemini/google_accounts.json`：更新 `active`，
   将原账号加入 `old`，移除目标账号的历史记录并去重，保留其他字段。
   缓存文件使用原子替换写入（Unix 权限 `0600`）；不存在时自动创建，格式损坏时不会覆盖。
@@ -78,6 +87,9 @@ Debian/Ubuntu 包名为 `libsecret-tools`）；headless 环境没有 Secret Serv
 * **查看当前激活的账号详情**：
   ```bash
   agy-auth current  # 或者 agy-auth whoami
+
+  # 输出结构化 JSON（无账号时输出 null，退出码仍为 0）
+  agy-auth current --json
   ```
 
 * **给账号打标签**：
@@ -87,6 +99,12 @@ Debian/Ubuntu 包名为 `libsecret-tools`）；headless 环境没有 Secret Serv
 
   # 给指定账号打 tag，序号来自 `agy-auth list` 的 ID 列（逗号分隔）
   agy-auth tag --id 1,3,5 "xxx"
+
+  # 直接按邮箱 / UUID / 行号定位单个账号
+  agy-auth tag --account user@gmail.com "xxx"
+
+  # 移除 tag（大小写不敏感匹配）
+  agy-auth tag --account user@gmail.com --remove "xxx"
 
   # 空 tag = 清除目标账号的全部标签
   agy-auth tag --all ""
@@ -119,7 +137,14 @@ Debian/Ubuntu 包名为 `libsecret-tools`）；headless 环境没有 Secret Serv
 * **删除账号**：
   ```bash
   agy-auth delete <account_email_or_id> # 或者 agy-auth remove <email_or_id>
+
+  # 跳过交互确认（脚本 / 非交互终端下必传，否则拒绝删除）
+  agy-auth delete <account> -y   # 等价于 --yes
   ```
+
+* **退出码约定**：命令执行成功返回 `0`；任何失败（账号不存在、网络
+  错误、JSON 解析失败等）都会输出 `Error: ...` 并以非零退出码结束，
+  方便在脚本中用 `&&` / `$?` 判断结果。
 
 * **导入账号**：
   ```bash
