@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 const { spawn } = require('child_process');
+const os = require('os');
 const path = require('path');
 const fs = require('fs');
 
@@ -56,6 +57,27 @@ if (!resolvedPath) {
 const args = process.argv.slice(2);
 const child = spawn(resolvedPath, args, { stdio: 'inherit' });
 
-child.on('close', (code) => {
-    process.exit(code);
+// Ctrl+C / termination aimed at the launcher must reach the binary, not just
+// kill the wrapper and orphan the child.
+const onSigint = () => child.kill('SIGINT');
+const onSigterm = () => child.kill('SIGTERM');
+process.on('SIGINT', onSigint);
+process.on('SIGTERM', onSigterm);
+
+child.on('error', (err) => {
+    console.error(`Error: Failed to launch agy-auth binary: ${err.message}`);
+    process.exit(1);
+});
+
+child.on('close', (code, signal) => {
+    // The child is gone: stop forwarding signals to a dead process.
+    process.removeListener('SIGINT', onSigint);
+    process.removeListener('SIGTERM', onSigterm);
+    if (code !== null) {
+        process.exit(code);
+    }
+    // Killed by a signal: mirror the shell convention (128 + signal number).
+    // An unrecognized signal still exits non-zero — never a fake success.
+    const signalNumber = signal && os.constants.signals[signal];
+    process.exit(typeof signalNumber === 'number' ? 128 + signalNumber : 1);
 });

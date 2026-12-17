@@ -15,12 +15,45 @@ jobs:
 
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint (clippy, deny warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test npm launcher script
+        run: node scripts/test-launcher.cjs
 
       - name: Run tests
         run: cargo test --locked
 
       - name: Build (host, release)
         run: cargo build --locked --release
+
+  check-cross-os:
+    name: Cross-OS check - ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: clippy
+
+      - name: Lint (clippy, deny warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
 
   zig-cross-build:
     name: Zig cross build - ${{ matrix.target }}
