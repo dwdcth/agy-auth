@@ -70,7 +70,7 @@ enum Commands {
     /// Switch active account
     #[command(alias = "use")]
     Switch {
-        /// The account ID or Email to switch to
+        /// The account ID, Email, or row number from `agy-auth list`
         account: Option<String>,
     },
 
@@ -85,7 +85,7 @@ enum Commands {
     /// Delete an account from the local registry
     #[command(alias = "remove")]
     Delete {
-        /// The account ID or Email to delete
+        /// The account ID, Email, or row number from `agy-auth list`
         account: String,
 
         /// Skip the interactive deletion confirmation
@@ -118,7 +118,7 @@ enum Commands {
     /// Detect or set the subscription tier (free / pro / ultra) of accounts
     #[command(alias = "plan")]
     Tier {
-        /// The account ID or Email. Omit to refresh ALL accounts.
+        /// The account ID, Email, or row number from `agy-auth list`. Omit to refresh ALL accounts.
         account: Option<String>,
 
         /// Manually set the tier instead of auto-detecting (e.g. free, pro, ultra)
