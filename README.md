@@ -13,7 +13,6 @@
 | Linux x64 | `agy-auth-linux-x86_64.tar.gz` |
 | Linux ARM64 (aarch64) | `agy-auth-linux-aarch64.tar.gz` |
 | Linux LoongArch64 | `agy-auth-linux-loongarch64.tar.gz` |
-| macOS x64 (Intel) | `agy-auth-macos-x86_64.tar.gz` |
 | macOS ARM64 (Apple Silicon) | `agy-auth-macos-aarch64.tar.gz` |
 | Windows x64 | `agy-auth-windows-x86_64.zip` |
 
